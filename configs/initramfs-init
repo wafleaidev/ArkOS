@@ -1,0 +1,114 @@
+#!/bin/sh
+# ArkOS initramfs init
+#
+# Layout this init expects:
+#   - a partition labeled ARKPERSIST (ext4) containing:
+#       rootfs.squashfs   -> read-only SquashFS base system
+#       upper/ work/      -> overlayfs persistence directories
+#   - the base system's /sbin/init (OpenRC via alpine-base) as PID 1.
+#
+# Kernel cmdline options:
+#   arkos.mode=rescue   -> drop into a text-only rescue shell
+#                          (read-only root + RAM overlay instead of persistence)
+#
+# Wide-hardware strategy: load common storage/USB/NVMe drivers first (fast
+# path); if the root partition is still not found, fall back to insmod-ing
+# every kernel module so SATA/NVMe/USB/virtio/MMC/RAID all get a chance.
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+mount -t proc     proc     /proc
+mount -t sysfs    sysfs    /sys
+mount -t devtmpfs devtmpfs /dev
+
+echo "ARKOS-init: loading drivers" > /dev/console
+KVER=$(uname -r)
+
+# --- fast path: common drivers on virtually every machine ---
+for _m in ata_piix ahci libata sd_mod sr_mod usb_storage uas nvme \
+          virtio_pci virtio_blk virtio_scsi mmc_block sdhci sdhci_pci \
+          xhci_pci xhci_plat_hcd ehci_pci ehci_hcd uhci_hcd \
+          rtsx_pci r8169 overlay; do
+	modprobe "$_m" >/dev/null 2>&1
+done
+sleep 1
+
+find_root() {
+	ROOTDEV=$(blkid -t LABEL=ARKPERSIST -o device 2>/dev/null | head -n1)
+	[ -n "$ROOTDEV" ] && return 0
+	for _d in /dev/sd[a-z][0-9]* /dev/vd[a-z][0-9]* \
+	          /dev/nvme[0-9]n[0-9]p[0-9]* /dev/mmcblk[0-9]p[0-9]*; do
+		[ -b "$_d" ] || continue
+		mount -t ext4 -o ro "$_d" /persist 2>/dev/null || continue
+		if [ -f /persist/rootfs.squashfs ]; then
+			ROOTDEV=$_d
+			return 0
+		fi
+		umount /persist 2>/dev/null
+	done
+	return 1
+}
+
+mkdir -p /persist /ro /newroot /ramdisk
+
+if ! find_root; then
+	# --- slow path: try every module (3 passes for dependency order) ---
+	echo "ARKOS-init: root not found, loading ALL modules" > /dev/console
+	for _pass in 1 2 3; do
+		for _m in $(find "/lib/modules/$KVER" -name '*.ko*' 2>/dev/null); do
+			insmod "$_m" >/dev/null 2>&1
+		done
+	done
+	sleep 1
+	find_root || true
+fi
+
+MODE=normal
+for _opt in $(cat /proc/cmdline); do
+	case "$_opt" in
+		arkos.mode=*) MODE=${_opt#arkos.mode=} ;;
+	esac
+done
+
+panic() {
+	echo "ARKOS-init: PANIC — $1" > /dev/console
+	ls -l /dev/sd* /dev/nvme* /dev/vd* /dev/mmcblk* > /dev/console 2>/dev/null
+	echo "ARKOS-init: dropping to emergency shell" > /dev/console
+	exec /bin/sh
+}
+
+[ -n "$ROOTDEV" ] || panic "no partition containing rootfs.squashfs (label ARKPERSIST) found"
+
+# The brute-force scan may have left /persist mounted read-only; ensure rw.
+if mountpoint -q /persist; then
+	mount -o remount,rw "$ROOTDEV" /persist || panic "cannot remount $ROOTDEV read-write"
+else
+	mount -t ext4 "$ROOTDEV" /persist || panic "cannot mount $ROOTDEV"
+fi
+[ -f /persist/rootfs.squashfs ] || panic "rootfs.squashfs missing on $ROOTDEV"
+
+mount -t squashfs -o ro /persist/rootfs.squashfs /ro || panic "squashfs mount failed"
+
+if [ "$MODE" = "rescue" ]; then
+	# Text-only rescue: read-only base + RAM overlay, busybox shell as init.
+	mount -t tmpfs tmpfs /ramdisk
+	mkdir -p /ramdisk/upper /ramdisk/work
+	mount -t overlay overlay -o lowerdir=/ro,upperdir=/ramdisk/upper,workdir=/ramdisk/work /newroot || panic "overlay (rescue) failed"
+	echo "ARKOS: rescue mode — text-only, read-only root + RAM overlay" > /dev/console
+	# exec so switch_root inherits PID 1 (busybox switch_root requires it)
+	exec switch_root /newroot /bin/sh -l
+fi
+
+# Normal mode: persistent overlay on the ARKPERSIST partition.
+# upperdir and workdir MUST live on the same read-write mount.
+mkdir -p /persist/upper /persist/work
+mount -t overlay overlay -o lowerdir=/ro,upperdir=/persist/upper,workdir=/persist/work /newroot || {
+	echo "ARKOS: overlay failed, falling back to RAM overlay" > /dev/console
+	mount -t tmpfs tmpfs /ramdisk
+	mkdir -p /ramdisk/upper /ramdisk/work
+	mount -t overlay overlay -o lowerdir=/ro,upperdir=/ramdisk/upper,workdir=/ramdisk/work /newroot || panic "overlay failed"
+}
+
+echo "ARKOS: real root mounted (kernel $KVER) — booting system" > /dev/console
+# exec so switch_root inherits PID 1 (busybox switch_root requires it)
+exec switch_root /newroot /sbin/init

@@ -110,7 +110,14 @@ machines.
 
 **Still open:** final project name (working name: ArkOS).
 
-## 8. Next steps (when approved), ordered by priority
+## 8. Base decision (prototype, confirmed)
+
+**Chosen: Alpine-based rootfs (apk packages) + custom build scripts.**
+- Not Buildroot (slower iteration; revisit if we need per-package control later) and not mkosi (no benefit for this layout).
+- Rationale: fastest path to a bootable image here; Alpine's kernel ships a broad driver set (priority #1); apk extraction keeps the image small and auditable.
+- Boot: GRUB legacy BIOS + UEFI from one FAT32 partition; SquashFS root + overlayfs persistence on an ext4 partition; text-only rescue mode via `arkos.mode=rescue` kernel cmdline.
+
+## 9. Next steps (when approved), ordered by priority
 
 1. Bootstrap buildroot/mkosi prototype on x86_64 — widest hardware support
    first: broad driver set, UEFI + BIOS boot, text-mode rescue fallback.
